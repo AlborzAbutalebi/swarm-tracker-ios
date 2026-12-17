@@ -1,3 +1,13 @@
+read the ai readme below if you want but what you need to know is:
+
+Lets you view subagents spawned by your dot. In my experience you can have 6 concurrent 6.2 sol or 6.2 astra on any effort level running 24/7 WITHOUT USING CODEX USAGE LIMITS. unfortunatelty 6.3 astra isn't supported right now, but still pretty cool! Free tokens! yay!
+Make your dot give you a folder that you setup once and then u can view your agents forever.
+
+I made this by shouting at my dot while taking a bath. all hail the singularity
+
+Here's the ai readme:
+
+
 # Swarm Tracker for iPhone
 
 A native SwiftUI viewer for shareable swarm milestones. It shows worker names, status, assignments, progress reports, and approved image, video, and PDF attachments. It is a viewer, not a direct API for ChatGPT, Dots, Codex, or any other agent service. The included example is synthetic.
