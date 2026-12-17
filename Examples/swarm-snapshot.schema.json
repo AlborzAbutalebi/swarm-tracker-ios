@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Swarm Tracker — shareable Dot snapshot, version 1",
+  "description": "Publish approved milestones only. Keep IDs opaque and stable; do not include private reasoning, prompts, paths, or provider credentials.",
+  "type": "object",
+  "required": ["schemaVersion", "scope", "origin", "generatedAt", "swarms"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "scope": {"const": "dot-swarm"},
+    "origin": {"enum": ["sample", "dot"]},
+    "generatedAt": {"type": "string", "format": "date-time"},
+    "swarms": {"type": "array", "items": {"$ref": "#/$defs/swarm"}}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,100}$", "description": "Unique across the entire snapshot, not an internal provider ID."},
+    "title": {"type": "string", "minLength": 1},
+    "swarm": {
+      "type": "object",
+      "required": ["id", "title", "summary", "workers"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "title": {"$ref": "#/$defs/title"},
+        "summary": {"type": "string"},
+        "workers": {"type": "array", "items": {"$ref": "#/$defs/worker"}}
+      },
+      "additionalProperties": false
+    },
+    "worker": {
+      "type": "object",
+      "required": ["id", "name", "assignment", "model", "effort", "status", "updatedAt", "milestones"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "name": {"$ref": "#/$defs/title"},
+        "assignment": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"},
+        "status": {"enum": ["queued", "running", "paused", "blocked", "completed"]},
+        "updatedAt": {"type": "string", "format": "date-time"},
+        "milestones": {"type": "array", "items": {"$ref": "#/$defs/milestone"}}
+      },
+      "additionalProperties": false
+    },
+    "milestone": {
+      "type": "object",
+      "required": ["id", "title", "body", "at", "kind", "artifacts"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "title": {"$ref": "#/$defs/title"}, "body": {"type": "string"},
+        "at": {"type": "string", "format": "date-time"},
+        "kind": {"enum": ["update", "finding", "blocker", "deliverable"]},
+        "artifacts": {"type": "array", "items": {"$ref": "#/$defs/artifact"}}
+      },
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["id", "title", "kind"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "title": {"$ref": "#/$defs/title"},
+        "kind": {"enum": ["image", "video", "pdf", "link"]},
+        "url": {"type": "string", "format": "uri", "pattern": "^https://"}
+      },
+      "if": {"properties": {"kind": {"const": "link"}}},
+      "then": {"required": ["url"]},
+      "additionalProperties": false
+    }
+  }
+}

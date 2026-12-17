@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "scope": "dot-swarm",
+  "origin": "sample",
+  "generatedAt": "2026-01-05T12:47:00Z",
+  "swarms": [
+    {
+      "id": "demo-swarm",
+      "title": "Sample swarm: community event",
+      "summary": "Fictional example illustrating the tracker. Nothing here is an actual Dot update.",
+      "workers": [
+        {
+          "id": "demo-worker-1",
+          "name": "Venue review",
+          "assignment": "Compare accessible venue layouts.",
+          "model": "Demo model",
+          "effort": "Sample only",
+          "status": "running",
+          "updatedAt": "2026-01-05T12:41:00Z",
+          "milestones": [
+            {
+              "id": "demo-milestone-1",
+              "title": "Layout sketch ready",
+              "body": "Synthetic preview for the image viewer.",
+              "at": "2026-01-05T12:29:00Z",
+              "kind": "deliverable",
+              "artifacts": [
+                {
+                  "id": "demo-image",
+                  "title": "Demo layout image",
+                  "kind": "image"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "demo-worker-2",
+          "name": "Schedule review",
+          "assignment": "Check the order of the proposed program.",
+          "model": "Demo model",
+          "effort": "Sample only",
+          "status": "completed",
+          "updatedAt": "2026-01-05T12:42:00Z",
+          "milestones": [
+            {
+              "id": "demo-milestone-2",
+              "title": "Sequence preview ready",
+              "body": "A short, synthetic animation shows three milestones.",
+              "at": "2026-01-05T12:30:00Z",
+              "kind": "deliverable",
+              "artifacts": [
+                {
+                  "id": "demo-video",
+                  "title": "Demo milestone animation",
+                  "kind": "video"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "demo-worker-3",
+          "name": "Budget review",
+          "assignment": "Gather the example line items.",
+          "model": "Demo model",
+          "effort": "Sample only",
+          "status": "paused",
+          "updatedAt": "2026-01-05T12:43:00Z",
+          "milestones": [
+            {
+              "id": "demo-milestone-3",
+              "title": "One-page sample ready",
+              "body": "A synthetic document for the PDF preview.",
+              "at": "2026-01-05T12:31:00Z",
+              "kind": "deliverable",
+              "artifacts": [
+                {
+                  "id": "demo-pdf",
+                  "title": "Demo report PDF",
+                  "kind": "pdf"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
