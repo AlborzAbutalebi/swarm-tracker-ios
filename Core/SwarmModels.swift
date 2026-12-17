@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum WorkerStatus: String, Codable, CaseIterable, Sendable {
     case queued, running, paused, blocked, completed
@@ -47,6 +52,8 @@ public struct Worker: Codable, Identifiable, Sendable {
     public let effort: String
     public let status: WorkerStatus
     public let updatedAt: Date
+    public let presentationSlot: Int?
+    public let archivedAt: Date?
     public let milestones: [Milestone]
 }
 
@@ -65,11 +72,13 @@ public struct Artifact: Codable, Identifiable, Sendable {
     public let kind: ArtifactKind
     // Optional for media imported locally; required for a user-opened link.
     public let url: URL?
+    /// Content-addressed, optional v1 extension. Only an explicitly followed folder may resolve it.
+    public let relativePath: String?
 }
 
 public enum SnapshotError: Error, LocalizedError {
     case tooLarge, unsupportedVersion, wrongScope, invalidIdentifier, duplicateIdentifier
-    case unsafeURL, missingURL, emptyTitle, olderSnapshot, sampleFeed
+    case unsafeURL, missingURL, invalidMediaReference, emptyTitle, olderSnapshot, sampleFeed
 
     public var errorDescription: String? {
         switch self {
@@ -79,6 +88,7 @@ public enum SnapshotError: Error, LocalizedError {
         case .invalidIdentifier: return "A snapshot item uses an invalid identifier."
         case .duplicateIdentifier: return "Two snapshot items use the same identifier."
         case .unsafeURL: return "An artifact has an unsafe or unsupported URL."
+        case .invalidMediaReference: return "An attachment has an invalid private media reference."
         case .missingURL: return "A link artifact is missing its address."
         case .emptyTitle: return "An item has no title."
         case .olderSnapshot: return "This update is older than the snapshot already on this device."
@@ -121,10 +131,16 @@ public enum SnapshotCodec {
             try check(swarm.id, title: swarm.title)
             for worker in swarm.workers {
                 try check(worker.id, title: worker.name)
+                if let slot = worker.presentationSlot, !(1...1_000_000_000).contains(slot) { throw SnapshotError.invalidIdentifier }
                 for milestone in worker.milestones {
                     try check(milestone.id, title: milestone.title)
                     for artifact in milestone.artifacts {
                         try check(artifact.id, title: artifact.title)
+                        if let path = artifact.relativePath {
+                            guard artifact.url == nil, FolderMediaReference(path, kind: artifact.kind) != nil else {
+                                throw SnapshotError.invalidMediaReference
+                            }
+                        }
                         if let url = artifact.url {
                             guard FeedAddress.isHTTPS(url) else { throw SnapshotError.unsafeURL }
                         } else if artifact.kind == .link {
@@ -155,5 +171,77 @@ public enum FeedAddress {
         isHTTPS(a) && isHTTPS(b)
             && a.host?.lowercased() == b.host?.lowercased()
             && (a.port ?? 443) == (b.port ?? 443)
+    }
+}
+
+
+/// There is no free-form filename, URL, or nesting. The digest is also verified before preview.
+public struct FolderMediaReference: Sendable {
+    public let filename: String
+    public let digest: String
+    public let suffix: String
+
+    public init?(_ path: String, kind: ArtifactKind) {
+        guard path.hasPrefix("media/") else { return nil }
+        let file = String(path.dropFirst(6))
+        let parts = file.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].utf8.count == 64,
+              parts[0].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        let ext = String(parts[1])
+        switch (kind, ext) {
+        case (.image, "png"), (.image, "jpg"), (.video, "mp4"), (.pdf, "pdf"): break
+        default: return nil
+        }
+        filename = file; digest = String(parts[0]); suffix = ext
+    }
+}
+
+public enum FolderMediaError: Error, LocalizedError {
+    case unavailable, untrusted, size, changed, inactive, rootUnavailable, directoryUnavailable, coordination, downloading, accessDenied
+    public var errorDescription: String? {
+        switch self {
+        case .rootUnavailable: return "The followed folder is not available. Reopen it in Sources."
+        case .directoryUnavailable: return "Waiting for the media folder to appear on this device."
+        case .coordination: return "The Files provider is still preparing this attachment."
+        case .downloading: return "Downloading this attachment from iCloud. The app will retry."
+        case .accessDenied: return "The Files provider could not open this attachment yet."
+        case .unavailable: return "This file hasn’t arrived on this device yet. Check your connection and retry."
+        case .untrusted: return "This attachment is not a supported regular file in the followed folder."
+        case .size: return "The attachment is empty or exceeds the 50 MB limit."
+        case .changed: return "The file doesn’t match the published attachment. Wait for it to sync and retry."
+        case .inactive: return "Follow the folder containing this snapshot to open its private attachments."
+        }
+    }
+}
+
+/// Descriptor-relative opens pin both directories and never follow symlinks, even during a rename.
+public enum ConfinedMediaReader {
+    public static let maxBytes = 50_000_000
+
+    public static func read(in folder: URL, ref: FolderMediaReference, maxBytes: Int = maxBytes) throws -> Data {
+        guard folder.isFileURL else { throw FolderMediaError.untrusted }
+        let root = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard root >= 0 else { throw FolderMediaError.rootUnavailable }
+        defer { close(root) }
+        let directory = openat(root, "media", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else {
+            throw errno == ENOENT ? FolderMediaError.directoryUnavailable : (errno == EACCES || errno == EPERM) ? FolderMediaError.accessDenied : FolderMediaError.untrusted
+        }
+        defer { close(directory) }
+        let media = openat(directory, ref.filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard media >= 0 else { throw errno == ENOENT ? FolderMediaError.unavailable : FolderMediaError.untrusted }
+        let handle = FileHandle(fileDescriptor: media, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(media, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1 else { throw FolderMediaError.untrusted }
+        guard (1...Int64(maxBytes)).contains(Int64(info.st_size)) else { throw FolderMediaError.size }
+        var data = Data()
+        while data.count <= maxBytes,
+              let chunk = try handle.read(upToCount: min(65_536, maxBytes + 1 - data.count)), !chunk.isEmpty {
+            data.append(chunk)
+        }
+        guard !data.isEmpty, data.count <= maxBytes else { throw FolderMediaError.size }
+        return data
     }
 }

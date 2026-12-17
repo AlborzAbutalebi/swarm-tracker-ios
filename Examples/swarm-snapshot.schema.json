@@ -33,6 +33,8 @@
         "assignment": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"},
         "status": {"enum": ["queued", "running", "paused", "blocked", "completed"]},
         "updatedAt": {"type": "string", "format": "date-time"},
+        "presentationSlot": {"type": "integer", "minimum": 1, "maximum": 1000000000},
+        "archivedAt": {"type": "string", "format": "date-time"},
         "milestones": {"type": "array", "items": {"$ref": "#/$defs/milestone"}}
       },
       "additionalProperties": false
@@ -54,10 +56,17 @@
       "properties": {
         "id": {"$ref": "#/$defs/id"}, "title": {"$ref": "#/$defs/title"},
         "kind": {"enum": ["image", "video", "pdf", "link"]},
-        "url": {"type": "string", "format": "uri", "pattern": "^https://"}
+        "url": {"type": "string", "format": "uri", "pattern": "^https://"},
+        "relativePath": {"type": "string", "pattern": "^media/[a-f0-9]{64}\\.(png|jpg|mp4|pdf)$", "description": "Optional private folder file named by lowercase SHA-256 of its exact bytes; never a URL."}
       },
       "if": {"properties": {"kind": {"const": "link"}}},
       "then": {"required": ["url"]},
+      "allOf": [
+        {"not": {"required": ["relativePath", "url"]}},
+        {"if": {"required": ["relativePath"], "properties": {"kind": {"const": "image"}}}, "then": {"properties": {"relativePath": {"pattern": "\\.(png|jpg)$"}}}},
+        {"if": {"required": ["relativePath"], "properties": {"kind": {"const": "video"}}}, "then": {"properties": {"relativePath": {"pattern": "\\.mp4$"}}}},
+        {"if": {"required": ["relativePath"], "properties": {"kind": {"const": "pdf"}}}, "then": {"properties": {"relativePath": {"pattern": "\\.pdf$"}}}}
+      ],
       "additionalProperties": false
     }
   }

@@ -11,6 +11,7 @@
       "workers": [
         {
           "id": "demo-worker-1",
+          "presentationSlot": 1,
           "name": "Venue review",
           "assignment": "Compare accessible venue layouts.",
           "model": "Demo model",
@@ -36,6 +37,7 @@
         },
         {
           "id": "demo-worker-2",
+          "presentationSlot": 2,
           "name": "Schedule review",
           "assignment": "Check the order of the proposed program.",
           "model": "Demo model",
@@ -61,6 +63,7 @@
         },
         {
           "id": "demo-worker-3",
+          "presentationSlot": 3,
           "name": "Budget review",
           "assignment": "Gather the example line items.",
           "model": "Demo model",

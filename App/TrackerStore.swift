@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 import ImageIO
 import PDFKit
 import CryptoKit
+import AVFoundation
 
 enum SourceType: String {
     case sample = "Sample"
@@ -121,6 +122,48 @@ enum FollowFolderReader {
         return (data, refreshed)
     }
 
+    /// Keep security scope active until macOS/iOS has coordinated the bytes into memory.
+    static func media(bookmark: Data, ref: FolderMediaReference, limit: Int = ConfinedMediaReader.maxBytes) throws -> Data {
+        var stale = false
+        guard let root = try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale),
+              root.startAccessingSecurityScopedResource() else { throw FollowFolderError.noAccess }
+        defer { root.stopAccessingSecurityScopedResource() }
+        return try media(in: root, ref: ref, limit: limit)
+    }
+
+    static func media(in root: URL, ref: FolderMediaReference, limit: Int = ConfinedMediaReader.maxBytes) throws -> Data {
+        let folder = root.appendingPathComponent("media", isDirectory: true)
+        let candidate = folder.appendingPathComponent(ref.filename)
+        guard let directory = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              directory.isDirectory == true else {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: folder)
+            throw FolderMediaError.directoryUnavailable
+        }
+        guard directory.isSymbolicLink != true else { throw FolderMediaError.untrusted }
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
+        if let attrs = try? candidate.resourceValues(forKeys: keys) {
+            guard attrs.isSymbolicLink != true else { throw FolderMediaError.untrusted }
+            if attrs.isUbiquitousItem == true, attrs.ubiquitousItemDownloadingStatus == .notDownloaded {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: candidate)
+                throw FolderMediaError.downloading
+            }
+        }
+        // The coordinator asks the Files provider to materialize the exact item. Never open its
+        // callback URL directly: re-open by pinned directory descriptors, then compare its digest.
+        var coordError: NSError?
+        var result: Result<Data, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: candidate, options: [],
+                                                         error: &coordError) { _ in
+            result = Result { try ConfinedMediaReader.read(in: root, ref: ref, maxBytes: limit) }
+        }
+        guard let result else { throw FolderMediaError.coordination }
+        let data = try result.get()
+        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == ref.digest else {
+            throw FolderMediaError.changed
+        }
+        return data
+    }
+
     // Resolve the child path anew each poll: an atomic rename can replace its inode.
     // The caller holds the folder's security scope across the entire coordinated read.
     static func readSelectedDirectory(_ directory: URL) throws -> Data {
@@ -167,9 +210,43 @@ enum FollowFolderReader {
     }
 }
 
+/// Foreground-only acceleration. File providers may coalesce/drop notifications, so the timer remains.
+final class FolderChangePresenter: NSObject, NSFilePresenter, @unchecked Sendable {
+    let presentedItemURL: URL?
+    let presentedItemOperationQueue: OperationQueue
+    private let changed: @Sendable () -> Void
+    private var registered = false
+
+    init?(bookmark: Data, changed: @escaping @Sendable () -> Void) {
+        var stale = false
+        guard let folder = try? URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale),
+              folder.startAccessingSecurityScopedResource() else { return nil }
+        self.presentedItemURL = folder
+        self.changed = changed
+        let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1; queue.qualityOfService = .utility
+        presentedItemOperationQueue = queue
+        super.init()
+        NSFileCoordinator.addFilePresenter(self)
+        registered = true
+    }
+    func stop() {
+        guard registered else { return }
+        registered = false
+        NSFileCoordinator.removeFilePresenter(self)
+        presentedItemURL?.stopAccessingSecurityScopedResource()
+    }
+    func presentedItemDidChange() { changed() }
+    func presentedSubitemDidAppear(at url: URL) { if url.lastPathComponent == FollowFolderReader.filename { changed() } }
+    func presentedSubitemDidChange(at url: URL) { if url.lastPathComponent == FollowFolderReader.filename { changed() } }
+    func presentedSubitem(at oldURL: URL, didMoveTo newURL: URL) {
+        if [oldURL.lastPathComponent, newURL.lastPathComponent].contains(FollowFolderReader.filename) { changed() }
+    }
+}
+
 @MainActor
 final class TrackerStore: ObservableObject {
     @Published private(set) var snapshot: SwarmSnapshot?
+    @Published private(set) var displayNumbers: [String: Int] = [:]
     @Published private(set) var source: SourceType = .sample
     @Published private(set) var feedURL: URL?
     @Published private(set) var followsFolder = false
@@ -180,6 +257,7 @@ final class TrackerStore: ObservableObject {
     private var installedFeedURL: URL?
     private var folderDigest: Data?
     private var acceptedFolderDate: Date?
+    private let folderSourceKey = "SwarmFeed.followFolderSource.v1"
     private let followFolderKey = "SwarmFeed.followFolderBookmark.v1"
     private let fm = FileManager.default
     private let session: URLSession = {
@@ -206,6 +284,9 @@ final class TrackerStore: ObservableObject {
     init() {
         let prefs = UserDefaults.standard
         followsFolder = prefs.data(forKey: followFolderKey) != nil
+        if followsFolder, prefs.string(forKey: folderSourceKey) == nil {
+            prefs.set(UUID().uuidString, forKey: folderSourceKey)
+        }
         if let text = prefs.string(forKey: endpointKey) { feedURL = FeedAddress.endpoint(from: text) }
         if let text = prefs.string(forKey: snapshotOriginKey) {
             installedFeedURL = FeedAddress.endpoint(from: text)
@@ -215,6 +296,7 @@ final class TrackerStore: ObservableObject {
             snapshot = value
             source = SourceType(rawValue: prefs.string(forKey: sourceKey) ?? "")
                 ?? (value.origin == .sample ? .sample : .imported)
+            updateNumbers(value)
             if followsFolder && source == .followedFolder {
                 acceptedFolderDate = value.generatedAt
             }
@@ -231,6 +313,7 @@ final class TrackerStore: ObservableObject {
             snapshot = decoded
             source = .sample
             installedFeedURL = nil
+            updateNumbers(decoded)
             lastChecked = nil
             errorText = nil
         } else {
@@ -281,9 +364,39 @@ final class TrackerStore: ObservableObject {
         disableFeed()
         stopFollowingFolder()
         if fm.fileExists(atPath: storage.path) { try fm.removeItem(at: storage) }
+        try? fm.removeItem(at: availabilityFile)
         UserDefaults.standard.removeObject(forKey: sourceKey)
         UserDefaults.standard.removeObject(forKey: snapshotOriginKey)
+        for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("SwarmFeed.workerNumbers.") {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        displayNumbers = [:]
         restoreSample()
+    }
+
+    func watchWhileOpen() -> FolderChangePresenter? {
+        guard followsFolder, let bookmark = UserDefaults.standard.data(forKey: followFolderKey) else { return nil }
+        let started = generation
+        return FolderChangePresenter(bookmark: bookmark) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == started else { return }
+                await self.refresh()
+            }
+        }
+    }
+
+    /// For old snapshots without an explicit presentation slot, keep a source-local worker number
+    /// stable across polls and launches. A worker number does not claim to be a platform runtime slot.
+    private func updateNumbers(_ value: SwarmSnapshot) {
+        let sourceID = (source == .followedFolder ? UserDefaults.standard.string(forKey: folderSourceKey) : installedFeedURL?.absoluteString) ?? source.rawValue
+        let digest = SHA256.hash(data: Data(sourceID.utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = "SwarmFeed.workerNumbers." + digest
+        var numbers = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
+        var next = (numbers.values.max() ?? 0) + 1
+        for swarm in value.swarms {
+            for w in swarm.workers where numbers[w.id] == nil { numbers[w.id] = next; next += 1 }
+        }
+        if displayNumbers != numbers { displayNumbers = numbers; UserDefaults.standard.set(numbers, forKey: key) }
     }
 
     var refreshKey: String {
@@ -294,8 +407,10 @@ final class TrackerStore: ObservableObject {
     func followFolder(_ url: URL) throws {
         let bookmark = try FollowFolderReader.bookmark(for: url)
         UserDefaults.standard.set(bookmark, forKey: followFolderKey)
+        UserDefaults.standard.set(UUID().uuidString, forKey: folderSourceKey)
         generation = UUID()
         folderDigest = nil
+        warmKey = ""; availability = nil; warmAttempt = .distantPast
         acceptedFolderDate = nil
         lastChecked = nil
         errorText = nil
@@ -306,8 +421,10 @@ final class TrackerStore: ObservableObject {
 
     func stopFollowingFolder() {
         UserDefaults.standard.removeObject(forKey: followFolderKey)
+        UserDefaults.standard.removeObject(forKey: folderSourceKey)
         generation = UUID()
         folderDigest = nil
+        warmKey = ""; availability = nil; warmAttempt = .distantPast
         acceptedFolderDate = nil
         followsFolder = false
         lastChecked = nil
@@ -346,7 +463,7 @@ final class TrackerStore: ObservableObject {
     }
 
     func refresh() async {
-        if followsFolder { await refreshFolder(); return }
+        if followsFolder { await refreshFolder(); if errorText == nil { await warmRecentMedia() }; return }
         guard !refreshing, let endpoint = feedURL else { return }
         guard let token = FeedToken.read(for: endpoint) else { errorText = "No feed token is configured."; return }
         let started = generation
@@ -389,6 +506,7 @@ final class TrackerStore: ObservableObject {
         installedFeedURL = endpoint
         self.source = source
         snapshot = value
+        updateNumbers(value)
         if source != .feed { lastChecked = nil }
         errorText = nil
     }
@@ -409,6 +527,85 @@ final class TrackerStore: ObservableObject {
 
     var mayFetchFeedMedia: Bool { source == .feed && feedURL != nil && installedFeedURL == feedURL }
 
+    struct Availability: Codable {
+        let checkedAt: Date
+        let expected: Int
+        let images: Int
+        let videos: Int
+        let documents: Int
+        let note: String?
+        var ready: Int { images + videos + documents }
+    }
+    @Published private(set) var availability: Availability?
+    private var warming = false
+    private var warmKey = ""
+    private var warmAttempt = Date.distantPast
+    private var availabilityFile: URL {
+        fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("SwarmTrackerAvailability.json")
+    }
+    /// Bounded offline preparation for at most two recently published files. No titles, paths,
+    /// identifiers or account details go into the on-device availability indicator.
+    private func warmRecentMedia() async {
+        guard canReadFolderMedia, !warming, let snapshot else { return }
+        var items: [(Date, Artifact)] = []
+        for s in snapshot.swarms { for w in s.workers { for m in w.milestones {
+            for a in m.artifacts where a.relativePath != nil && a.kind != .link { items.append((m.at, a)) }
+        } } }
+        let recent = items.sorted { $0.0 == $1.0 ? $0.1.id < $1.1.id : $0.0 > $1.0 }.prefix(2).map(\.1)
+        let key = recent.compactMap(\.relativePath).joined(separator: "\n")
+        if warmKey == key, let availability, availability.ready == recent.count || Date.now.timeIntervalSince(warmAttempt) < 8 { return }
+        warming = true
+        defer { warming = false }
+        let start = generation
+        var image = 0, video = 0, pdf = 0
+        var note: String?
+        for a in recent {
+            guard !Task.isCancelled, start == generation, canReadFolderMedia else { return }
+            do {
+                let url = try await folderMedia(a, limit: 8_000_000)
+                if a.kind == .video {
+                    let asset = AVURLAsset(url: url)
+                    let tracks = try await asset.loadTracks(withMediaType: .video)
+                    guard !tracks.isEmpty else { continue }
+                    video += 1
+                } else if a.kind == .image { image += 1 }
+                else if a.kind == .pdf { pdf += 1 }
+            } catch let error as FolderMediaError { note = error.errorDescription }
+              catch let error as FollowFolderError { note = error.errorDescription }
+              catch let error as TrackerError { note = error.errorDescription }
+              catch { note = "The Files provider could not finish the read. Keep the app open and retry." }
+        }
+        guard !Task.isCancelled, start == generation, canReadFolderMedia else { return }
+        warmKey = key; warmAttempt = .now
+        let info = Availability(checkedAt: .now, expected: recent.count, images: image, videos: video, documents: pdf, note: note)
+        availability = info
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(info) {
+            try? data.write(to: availabilityFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
+    var canReadFolderMedia: Bool {
+        source == .followedFolder && followsFolder && acceptedFolderDate != nil
+    }
+
+    /// Automatic only for attachments bound to this folder, never a link or an imported snapshot.
+    func folderMedia(_ artifact: Artifact, limit: Int = ConfinedMediaReader.maxBytes) async throws -> URL {
+        guard canReadFolderMedia,
+              let path = artifact.relativePath, let ref = FolderMediaReference(path, kind: artifact.kind),
+              let bookmark = UserDefaults.standard.data(forKey: followFolderKey) else { throw FolderMediaError.inactive }
+        if let cached = localMedia(artifact) { return cached }
+        let started = generation
+        let data = try await Task.detached(priority: .utility) {
+            let data = try FollowFolderReader.media(bookmark: bookmark, ref: ref, limit: limit)
+            try Self.validateMedia(data, kind: artifact.kind, suffix: ref.suffix)
+            return data
+        }.value
+        try Task.checkCancellation()
+        guard started == generation, canReadFolderMedia else { throw TrackerError.expiredConfiguration }
+        return try storeValidated(data, for: artifact)
+    }
+
     func getMedia(_ artifact: Artifact) async throws -> URL {
         if let local = localMedia(artifact) { return local }
         guard artifact.kind != .link,
@@ -427,8 +624,9 @@ final class TrackerStore: ObservableObject {
 
     func localMedia(_ artifact: Artifact) -> URL? {
         let target = storedMediaURL(artifact)
+        if artifact.relativePath != nil && !canReadFolderMedia { return nil }
         if fm.fileExists(atPath: target.path) { return target }
-        guard snapshot?.origin == .sample else { return nil }
+        guard artifact.relativePath == nil, snapshot?.origin == .sample else { return nil }
         switch artifact.id {
         case "demo-image": return Bundle.main.url(forResource: "DemoPreview", withExtension: "png")
         case "demo-pdf": return Bundle.main.url(forResource: "DemoReport", withExtension: "pdf")
@@ -442,9 +640,12 @@ final class TrackerStore: ObservableObject {
         let origin = snapshot?.origin.rawValue ?? "dot"
         let key = [origin, installedFeedURL?.absoluteString ?? "", artifact.id,
                    artifact.kind.rawValue, artifact.url?.absoluteString ?? ""].joined(separator: "\n")
-        let safeName = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return mediaDirectory.appendingPathComponent(safeName)
-            .appendingPathExtension(artifact.kind.fileExtension)
+        let extended = artifact.relativePath.map {
+            key + "\n" + (UserDefaults.standard.string(forKey: folderSourceKey) ?? "") + "\n" + $0
+        } ?? key
+        let safeName = SHA256.hash(data: Data(extended.utf8)).map { String(format: "%02x", $0) }.joined()
+        return mediaDirectory.appendingPathComponent((artifact.relativePath == nil ? "" : "folder-") + safeName)
+            .appendingPathExtension(artifact.relativePath.flatMap { FolderMediaReference($0, kind: artifact.kind)?.suffix } ?? artifact.kind.fileExtension)
     }
 
     func importMedia(_ url: URL, for artifact: Artifact) throws -> URL {
@@ -458,16 +659,23 @@ final class TrackerStore: ObservableObject {
         guard s.isRegularFile == true else { throw TrackerError.mediaType }
         guard let size = s.fileSize, size <= maxMediaBytes else { throw TrackerError.mediaSize }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        try Self.validateMedia(data, kind: artifact.kind, suffix: nil)
+        return try storeValidated(data, for: artifact)
+    }
+
+    nonisolated static func validateMedia(_ data: Data, kind: ArtifactKind, suffix: String?) throws {
+        guard !data.isEmpty, data.count <= ConfinedMediaReader.maxBytes else { throw TrackerError.mediaSize }
         // Constrain the accepted bytes; extensions and supplied MIME types are not trusted.
-        switch artifact.kind {
+        switch kind {
         case .image:
             guard let image = CGImageSourceCreateWithData(data as CFData, nil),
                   let type = CGImageSourceGetType(image),
                   ["public.jpeg", "public.png", "public.heic", "com.compuserve.gif"].contains(type as String),
+                  (suffix == nil || (suffix == "png" && type as String == "public.png") || (suffix == "jpg" && type as String == "public.jpeg")),
                   let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [String: Any],
                   let width = props[kCGImagePropertyPixelWidth as String] as? Int,
                   let height = props[kCGImagePropertyPixelHeight as String] as? Int,
-                  (1...8192).contains(width), (1...8192).contains(height) else { throw TrackerError.mediaType }
+                  (1...8192).contains(width), (1...8192).contains(height), width * height <= 32_000_000 else { throw TrackerError.mediaType }
         case .pdf:
             guard data.starts(with: Data("%PDF-".utf8)), PDFDocument(data: data) != nil else {
                 throw TrackerError.mediaType
@@ -478,10 +686,30 @@ final class TrackerStore: ObservableObject {
         case .link:
             throw TrackerError.mediaType
         }
+    }
+
+    // Keep older published files available on demand without allowing many waves to fill the phone.
+    // Manual imports are intentionally excluded: they may be the user's only local copy.
+    private func trimFolderCache(keeping newest: URL) {
+        guard let files = try? fm.contentsOfDirectory(at: mediaDirectory, includingPropertiesForKeys: [.fileSizeKey,.contentModificationDateKey]) else { return }
+        var records: [(URL, Int, Date)] = []
+        for f in files where f.lastPathComponent.hasPrefix("folder-") {
+            if let m = try? f.resourceValues(forKeys: [.fileSizeKey,.contentModificationDateKey]) {
+                records.append((f, m.fileSize ?? 0, m.contentModificationDate ?? .distantPast))
+            }
+        }
+        var total = records.reduce(0) { $0 + $1.1 }
+        for (f, bytes, _) in records.sorted(by: { $0.2 < $1.2 }) where total > 200_000_000 && f != newest {
+            do { try fm.removeItem(at: f); total -= bytes } catch { continue }
+        }
+    }
+
+    private func storeValidated(_ data: Data, for artifact: Artifact) throws -> URL {
         try ensureStorage()
         try fm.createDirectory(at: mediaDirectory, withIntermediateDirectories: true)
         let target = storedMediaURL(artifact)
         try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        if artifact.relativePath != nil { trimFolderCache(keeping: target) }
         return target
     }
 }
